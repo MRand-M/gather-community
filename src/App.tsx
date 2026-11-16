@@ -12,6 +12,12 @@ type Message = {
   color: string;
   time: string;
   text: string;
+  edited?: boolean;
+  replyTo?: {
+    name: string;
+    text: string;
+  };
+  reactions?: Record<string, string[]>;
 };
 
 const startingGroups: ChannelGroup[] = [
@@ -45,6 +51,8 @@ function App() {
   const [dmMessages, setDmMessages] = useState<Record<string, Message[]>>({});
 
   const [message, setMessage] = useState("");
+  const [replyTo, setReplyTo] = useState<Message | null>(null);
+  const [editingMessageId, setEditingMessageId] = useState<number | null>(null);
   const [channelMessages, setChannelMessages] = useState<
     Record<string, Message[]>
   >({
@@ -147,6 +155,21 @@ function App() {
     const text = message.trim();
     if (!text) return;
 
+    // Editing an existing message
+    if (editingMessageId !== null) {
+      updateCurrentMessages((previous) =>
+        previous.map((item) =>
+          item.id === editingMessageId
+            ? { ...item, text, edited: true }
+            : item
+        )
+      );
+
+      setEditingMessageId(null);
+      setMessage("");
+      return;
+    }
+
     const newMessage: Message = {
       id: Date.now(),
       name: "You",
@@ -156,22 +179,78 @@ function App() {
         minute: "2-digit",
       }),
       text,
+      replyTo: replyTo
+        ? { name: replyTo.name, text: replyTo.text }
+        : undefined,
+      reactions: {},
     };
 
+    updateCurrentMessages((previous) => [...previous, newMessage]);
+
+    setMessage("");
+    setReplyTo(null);
+  }
+
+
+
+  function updateCurrentMessages(
+    updater: (previous: Message[]) => Message[]
+  ) {
     if (view === "dm" && activeDM) {
       setDmMessages((previous) => ({
         ...previous,
-        [activeDM]: [...(previous[activeDM] || []), newMessage],
+        [activeDM]: updater(previous[activeDM] || []),
       }));
     } else if (view === "channels") {
-        setChannelMessages((prev) => ({
-          ...prev,
-          [channel]: [...(prev[channel] || []), newMessage],
-        }));
-      }
-
-    setMessage("");
+      setChannelMessages((previous) => ({
+        ...previous,
+        [channel]: updater(previous[channel] || []),
+      }));
+    }
   }
+
+  function startReply(item: Message) {
+    setReplyTo(item);
+    setEditingMessageId(null);
+  }
+
+  function startEdit(item: Message) {
+    if (item.name !== "You") return;
+
+    setEditingMessageId(item.id);
+    setMessage(item.text);
+    setReplyTo(null);
+  }
+
+  function deleteMessage(id: number) {
+    if (!window.confirm("Delete this message?")) return;
+
+    updateCurrentMessages((previous) =>
+      previous.filter((item) => item.id !== id)
+    );
+  }
+
+  function toggleReaction(id: number, emoji: string) {
+    updateCurrentMessages((previous) =>
+      previous.map((item) => {
+        if (item.id !== id) return item;
+
+        const reactions = { ...item.reactions };
+        const users = reactions[emoji] || [];
+
+        reactions[emoji] = users.includes("You")
+          ? users.filter((user) => user !== "You")
+          : [...users, "You"];
+
+        if (reactions[emoji].length === 0) {
+          delete reactions[emoji];
+        }
+
+        return { ...item, reactions };
+      })
+    );
+  }
+
 
   const currentMessages = view === "dm"
     ? (activeDM ? dmMessages[activeDM] || [] : [])
@@ -370,15 +449,51 @@ function App() {
                   >
                     {item.name[0]}
                   </div>
+
                   <div className="message-content">
                     <div className="message-meta">
                       <strong>{item.name}</strong>
-                      <span>{item.time}</span>
+                      <span>
+                        {item.time}
+                        {item.edited && " (edited)"}
+                      </span>
                     </div>
+
+                    {item.replyTo && (
+                      <div className="reply-reference">
+                        ↳ {item.replyTo.name}: {item.replyTo.text}
+                      </div>
+                    )}
+
                     <p>{item.text}</p>
+
+                    <div className="message-actions">
+                      <button onClick={() => startReply(item)}>↩ Reply</button>
+                      <button onClick={() => toggleReaction(item.id, "👍")}>👍</button>
+                      <button onClick={() => toggleReaction(item.id, "❤️")}>❤️</button>
+                      <button onClick={() => toggleReaction(item.id, "😂")}>😂</button>
+
+                      {item.name === "You" && (
+                        <>
+                          <button onClick={() => startEdit(item)}>✎ Edit</button>
+                          <button onClick={() => deleteMessage(item.id)}>× Delete</button>
+                        </>
+                      )}
+                    </div>
+
+                    {Object.entries(item.reactions || {}).map(([emoji, users]) => (
+                      <button
+                        className="reaction-chip"
+                        key={emoji}
+                        onClick={() => toggleReaction(item.id, emoji)}
+                      >
+                        {emoji} {users.length}
+                      </button>
+                    ))}
                   </div>
                 </div>
               ))}
+
             </>
           )}
         </section>

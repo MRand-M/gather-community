@@ -578,3 +578,46 @@
   outline: 2px solid #5865f2;
   outline-offset: 2px;
 }
+
+
+.message-actions {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+  margin-top: 7px;
+  opacity: 0;
+  transition: opacity 0.15s;
+}
+
+.message:hover .message-actions {
+  opacity: 1;
+}
+
+.message-actions button,
+.reaction-chip {
+  background: #2b2d31;
+  color: #b5bac1;
+  border: 1px solid #404249;
+  border-radius: 5px;
+  padding: 4px 8px;
+  font-size: 12px;
+  cursor: pointer;
+}
+
+.message-actions button:hover,
+.reaction-chip:hover {
+  background: #404249;
+  color: white;
+}
+
+.reply-reference {
+  border-left: 3px solid #5865f2;
+  padding: 4px 8px;
+  margin: 5px 0;
+  color: #949ba4;
+  font-size: 12px;
+}
+
+.reaction-chip {
+  margin: 5px 4px 0 0;
+}
