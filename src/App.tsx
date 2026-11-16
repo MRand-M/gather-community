@@ -1,4 +1,3 @@
-
 import { useState } from "react";
 import "./App.css";
 
@@ -165,19 +164,18 @@ function App() {
         [activeDM]: [...(previous[activeDM] || []), newMessage],
       }));
     } else if (view === "channels") {
-      setChannelMessages((prev) => ({
-        ...prev,
-        [channel]: [...(prev[channel] || []), newMessage],
-      }));
-    }
+        setChannelMessages((prev) => ({
+          ...prev,
+          [channel]: [...(prev[channel] || []), newMessage],
+        }));
+      }
 
     setMessage("");
   }
 
-  const currentMessages =
-    view === "dm" && activeDM
-      ? dmMessages[activeDM] || []
-      : messages;
+  const currentMessages = view === "dm"
+    ? (activeDM ? dmMessages[activeDM] || [] : [])
+    : (channelMessages[channel] || []);
 
   return (
     <div className="app">
@@ -339,6 +337,7 @@ function App() {
           </div>
         </header>
 
+
         <section className="messages">
           {view === "dm" && !activeDM ? (
             <div className="empty-channel">
@@ -363,7 +362,7 @@ function App() {
                 </p>
               </div>
 
-              (channelMessages[channel] || []).map((msg) => (
+              {currentMessages.map((item) => (
                 <div className="message" key={item.id}>
                   <div
                     className="avatar message-avatar"
