@@ -19,14 +19,15 @@ type ChannelGroup = {
 };
 
 type Message = {
-  id: number;
+  id: string;
+  userId: string;
   name: string;
   color: string;
   time: string;
   text: string;
   edited?: boolean;
   replyTo?: {
-    id: number;
+    id: string;
     name: string;
     text: string;
   };
@@ -45,12 +46,6 @@ type Member = {
   color: string;
   status: "online" | "offline";
 };
-
-const initialMessages: Message[] = [
-  { id: 1, name: "Alex", color: "#e5a45b", time: "09:30", text: "Welcome to Gather! 🎉" },
-  { id: 2, name: "Sam", color: "#65a8dc", time: "09:32", text: "Hey everyone!" },
-  { id: 3, name: "Jordan", color: "#b18be0", time: "09:35", text: "This is our new community." },
-];
 
 function App() {
     // Authentication
@@ -210,7 +205,7 @@ function App() {
           setOnlineUserIds(onlineIds);
 
           console.log("Online user IDs:", onlineIds);
-        })
+                  })
         .subscribe(async (status) => {
           console.log("Presence status:", status);
 
@@ -304,25 +299,16 @@ function App() {
     message: Message;
   } | null>(null);
 
-  const [editingMessageId, setEditingMessageId] = useState<number | null>(null);
+  const [editingMessageId, setEditingMessageId] = useState<string | null>(null);
   const [editingText, setEditingText] = useState("");
-  const [openEmojiFor, setOpenEmojiFor] = useState<number | null>(null);
+  const [openEmojiFor, setOpenEmojiFor] = useState<string | null>(null);
 
   const contextKey =
     view === "dm" ? `dm:${activeDM ?? ""}` : `channel:${channel}`;
 
   const [channelMessages, setChannelMessages] = useState<
     Record<string, Message[]>
-  >({
-    general: initialMessages,
-    welcome: [],
-    announcements: [],
-    rules: [],
-    random: [],
-    media: [],
-    Lounge: [],
-    Gaming: [],
-  });
+  >({});
 
   const selectedMember = members.find((member) => member.name === activeDM);
 
@@ -422,7 +408,8 @@ function App() {
         : null;
 
     const newMessage: Message = {
-      id: Date.now(),
+      id: Date.now().toString(),
+      userId: session.user.id,
       name: "You",
       color: "#65bd91",
       time: new Date().toLocaleTimeString([], {
@@ -483,7 +470,7 @@ function App() {
     setEditingText("");
   }
 
-  function saveEdit(id: number) {
+  function saveEdit(id: string) {
     const text = editingText.trim();
     if (!text) return;
 
@@ -496,7 +483,7 @@ function App() {
     cancelEdit();
   }
 
-  function deleteMessage(id: number) {
+  function deleteMessage(id: string) {
     if (!window.confirm("Delete this message?")) return;
 
     updateCurrentMessages((previous) =>
@@ -507,7 +494,7 @@ function App() {
     setOpenEmojiFor(null);
   }
 
-  function toggleReaction(id: number, emoji: string) {
+  function toggleReaction(id: string, emoji: string) {
     updateCurrentMessages((previous) =>
       previous.map((item) => {
         if (item.id !== id) return item;
