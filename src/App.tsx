@@ -1,5 +1,17 @@
-import { useState } from "react";
+import { useEffect, useState } from "react";
+import type { FormEvent } from "react";
+import type { Session } from "@supabase/supabase-js";
+import { supabase } from "./lib/supabase";
+import EmojiPicker, { Theme } from "emoji-picker-react";
 import "./App.css";
+
+type Profile = {
+  id: string;
+  username: string;
+  display_name: string;
+  avatar_url: string | null;
+  created_at: string;
+};
 
 type ChannelGroup = {
   category: string;
@@ -14,6 +26,7 @@ type Message = {
   text: string;
   edited?: boolean;
   replyTo?: {
+    id: number;
     name: string;
     text: string;
   };
@@ -26,13 +39,12 @@ const startingGroups: ChannelGroup[] = [
   { category: "VOICE", channels: ["Lounge", "Gaming"] },
 ];
 
-const members = [
-  { name: "Alex", color: "#e5a45b", status: "online" },
-  { name: "Sam", color: "#65a8dc", status: "online" },
-  { name: "Jordan", color: "#b18be0", status: "online" },
-  { name: "Taylor", color: "#65bd91", status: "idle" },
-  { name: "Chris", color: "#d87979", status: "offline" },
-];
+type Member = {
+  id: string;
+  name: string;
+  color: string;
+  status: "online" | "offline";
+};
 
 const initialMessages: Message[] = [
   { id: 1, name: "Alex", color: "#e5a45b", time: "09:30", text: "Welcome to Gather! 🎉" },
@@ -41,6 +53,241 @@ const initialMessages: Message[] = [
 ];
 
 function App() {
+    // Authentication
+    const [session, setSession] = useState<Session | null>(null);
+    const [authLoading, setAuthLoading] = useState(true);
+    const [profile, setProfile] = useState<Profile | null>(null);
+    const [profileLoading, setProfileLoading] = useState(false);
+    const [profileError, setProfileError] = useState("");
+    const [members, setMembers] = useState<Member[]>([]);
+    const [membersLoading, setMembersLoading] = useState(false);
+    const [onlineUserIds, setOnlineUserIds] = useState<string[]>([]);
+    const [authMode, setAuthMode] = useState<"login" | "register">("login");
+    const [authEmail, setAuthEmail] = useState("");
+    const [authPassword, setAuthPassword] = useState("");
+    const [authDisplayName, setAuthDisplayName] = useState("");
+
+    const [authError, setAuthError] = useState("");
+    const [authMessage, setAuthMessage] = useState("");
+    const [authSubmitting, setAuthSubmitting] = useState(false);
+
+    useEffect(() => {
+      supabase.auth.getSession().then(({ data, error }) => {
+        if (error) {
+          setAuthError(error.message);
+        }
+
+        setSession(data.session);
+        setAuthLoading(false);
+      });
+
+      const {
+        data: { subscription },
+      } = supabase.auth.onAuthStateChange((_event, session) => {
+        setSession(session);
+      });
+
+      return () => subscription.unsubscribe();
+    }, []);
+
+    useEffect(() => {
+      if (!session) {
+        setProfile(null);
+        return;
+      }
+
+      async function loadProfile() {
+        setProfileLoading(true);
+        setProfileError("");
+
+        const { data, error } = await supabase
+          .from("profiles")
+          .select("*")
+          .eq("id", session!.user.id)
+          .single();
+
+        if (error) {
+          console.error("Failed to load profile:", error);
+          setProfileError(error.message);
+          setProfile(null);
+        } else {
+          setProfile(data as Profile);
+        }
+
+        setProfileLoading(false);
+      }
+
+      loadProfile();
+    }, [session]);
+
+    useEffect(() => {
+      if (!session) {
+        setMembers([]);
+        return;
+      }
+
+      async function loadMembers() {
+        setMembersLoading(true);
+
+        const { data, error } = await supabase
+          .from("profiles")
+          .select("id, username, display_name");
+
+        if (error) {
+          console.error("Failed to load members:", error);
+        } else {
+          const colors = [
+            "#e5a45b",
+            "#65a8dc",
+            "#b18be0",
+            "#65bd91",
+            "#d87979",
+            "#d6b45c",
+          ];
+
+          setMembers(
+            data.map((user, index) => ({
+              id: user.id,
+              name: user.display_name || user.username,
+              color: colors[index % colors.length],
+              status: onlineUserIds.includes(user.id)
+                ? "online"
+                : "offline",
+            }))
+          );
+        }
+
+        setMembersLoading(false);
+      }
+
+      // 首次读取成员
+      loadMembers();
+
+      // 监听 Profiles 数据库变化
+      const membersChannel = supabase
+        .channel("members-realtime")
+        .on(
+          "postgres_changes",
+          {
+            event: "*",
+            schema: "public",
+            table: "profiles",
+          },
+          () => {
+            console.log("Profiles changed. Reloading members...");
+            loadMembers();
+          }
+        )
+        .subscribe((status) => {
+          console.log("Members Realtime:", status);
+        });
+
+      return () => {
+        supabase.removeChannel(membersChannel);
+      };
+    }, [session]);
+
+    useEffect(() => {
+      if (!session) {
+        setOnlineUserIds([]);
+        return;
+      }
+
+      const presenceChannel = supabase.channel("gather-presence", {
+        config: {
+          presence: {
+            key: session.user.id,
+          },
+        },
+      });
+
+      presenceChannel
+        .on("presence", { event: "sync" }, () => {
+          const state = presenceChannel.presenceState();
+
+          const onlineIds = Object.keys(state);
+
+          setOnlineUserIds(onlineIds);
+
+          console.log("Online user IDs:", onlineIds);
+        })
+        .subscribe(async (status) => {
+          console.log("Presence status:", status);
+
+          if (status === "SUBSCRIBED") {
+            await presenceChannel.track({
+              user_id: session.user.id,
+              online_at: new Date().toISOString(),
+            });
+
+            console.log("Presence tracking started");
+          }
+        });
+
+      return () => {
+        supabase.removeChannel(presenceChannel);
+      };
+    }, [session]);
+
+    useEffect(() => {
+      setMembers((currentMembers) =>
+        currentMembers.map((member) => ({
+          ...member,
+          status: onlineUserIds.includes(member.id)
+            ? "online"
+            : "offline",
+        }))
+      );
+    }, [onlineUserIds]);
+    
+    async function handleAuth(event: FormEvent<HTMLFormElement>) {
+      event.preventDefault();
+
+      setAuthError("");
+      setAuthMessage("");
+      setAuthSubmitting(true);
+
+      try {
+        if (authMode === "register") {
+          if (!authDisplayName.trim()) {
+            setAuthError("Please enter a display name.");
+            return;
+          }
+
+          const { data, error } = await supabase.auth.signUp({
+            email: authEmail.trim(),
+            password: authPassword,
+            options: {
+              emailRedirectTo: window.location.origin,
+              data: {
+                display_name: authDisplayName.trim(),
+              },
+            },
+          });
+
+          if (error) throw error;
+
+          if (!data.session) {
+            setAuthMessage(
+              "Registration successful! Please check your email to confirm your account."
+            );
+          }
+        } else {
+          const { error } = await supabase.auth.signInWithPassword({
+            email: authEmail.trim(),
+            password: authPassword,
+          });
+
+          if (error) throw error;
+        }
+      } catch (error) {
+        setAuthError(
+          error instanceof Error ? error.message : "Something went wrong."
+        );
+      } finally {
+        setAuthSubmitting(false);
+      }
+    }
   const [groups, setGroups] = useState(startingGroups);
   const [collapsed, setCollapsed] = useState<Record<string, boolean>>({});
   const [channel, setChannel] = useState("general");
@@ -51,8 +298,19 @@ function App() {
   const [dmMessages, setDmMessages] = useState<Record<string, Message[]>>({});
 
   const [message, setMessage] = useState("");
-  const [replyTo, setReplyTo] = useState<Message | null>(null);
+
+  const [replyTarget, setReplyTarget] = useState<{
+    contextKey: string;
+    message: Message;
+  } | null>(null);
+
   const [editingMessageId, setEditingMessageId] = useState<number | null>(null);
+  const [editingText, setEditingText] = useState("");
+  const [openEmojiFor, setOpenEmojiFor] = useState<number | null>(null);
+
+  const contextKey =
+    view === "dm" ? `dm:${activeDM ?? ""}` : `channel:${channel}`;
+
   const [channelMessages, setChannelMessages] = useState<
     Record<string, Message[]>
   >({
@@ -75,6 +333,9 @@ function App() {
     setActiveDM(name);
     setView("dm");
     setMessage("");
+    setReplyTarget(null);
+    setEditingMessageId(null);
+    setOpenEmojiFor(null);
   }
 
   function addChannel(category: string) {
@@ -155,20 +416,10 @@ function App() {
     const text = message.trim();
     if (!text) return;
 
-    // Editing an existing message
-    if (editingMessageId !== null) {
-      updateCurrentMessages((previous) =>
-        previous.map((item) =>
-          item.id === editingMessageId
-            ? { ...item, text, edited: true }
-            : item
-        )
-      );
-
-      setEditingMessageId(null);
-      setMessage("");
-      return;
-    }
+    const validReply =
+      replyTarget?.contextKey === contextKey
+        ? replyTarget.message
+        : null;
 
     const newMessage: Message = {
       id: Date.now(),
@@ -179,8 +430,12 @@ function App() {
         minute: "2-digit",
       }),
       text,
-      replyTo: replyTo
-        ? { name: replyTo.name, text: replyTo.text }
+      replyTo: validReply
+        ? {
+            id: validReply.id,
+            name: validReply.name,
+            text: validReply.text,
+          }
         : undefined,
       reactions: {},
     };
@@ -188,10 +443,8 @@ function App() {
     updateCurrentMessages((previous) => [...previous, newMessage]);
 
     setMessage("");
-    setReplyTo(null);
+    setReplyTarget(null);
   }
-
-
 
   function updateCurrentMessages(
     updater: (previous: Message[]) => Message[]
@@ -210,16 +463,37 @@ function App() {
   }
 
   function startReply(item: Message) {
-    setReplyTo(item);
+    setReplyTarget({ contextKey, message: item });
     setEditingMessageId(null);
+    setEditingText("");
+    setOpenEmojiFor(null);
   }
 
   function startEdit(item: Message) {
     if (item.name !== "You") return;
 
     setEditingMessageId(item.id);
-    setMessage(item.text);
-    setReplyTo(null);
+    setEditingText(item.text);
+    setReplyTarget(null);
+    setOpenEmojiFor(null);
+  }
+
+  function cancelEdit() {
+    setEditingMessageId(null);
+    setEditingText("");
+  }
+
+  function saveEdit(id: number) {
+    const text = editingText.trim();
+    if (!text) return;
+
+    updateCurrentMessages((previous) =>
+      previous.map((item) =>
+        item.id === id ? { ...item, text, edited: true } : item
+      )
+    );
+
+    cancelEdit();
   }
 
   function deleteMessage(id: number) {
@@ -228,6 +502,9 @@ function App() {
     updateCurrentMessages((previous) =>
       previous.filter((item) => item.id !== id)
     );
+
+    if (editingMessageId === id) cancelEdit();
+    setOpenEmojiFor(null);
   }
 
   function toggleReaction(id: number, emoji: string) {
@@ -251,11 +528,127 @@ function App() {
     );
   }
 
-
   const currentMessages = view === "dm"
     ? (activeDM ? dmMessages[activeDM] || [] : [])
     : (channelMessages[channel] || []);
 
+  if (authLoading) {
+    return (
+      <div className="auth-screen">
+        <div className="auth-card">
+          <div className="auth-logo">G</div>
+          <h2>Gather</h2>
+          <p>Loading your account...</p>
+        </div>
+      </div>
+    );
+  }
+
+  if (!session) {
+    return (
+      <div className="auth-screen">
+        <div className="auth-card">
+          <div className="auth-logo">G</div>
+
+          <h1>Gather</h1>
+
+          <p className="auth-subtitle">
+            Your community, all in one place.
+          </p>
+
+          <div className="auth-tabs">
+            <button
+              className={authMode === "login" ? "active" : ""}
+              onClick={() => {
+                setAuthMode("login");
+                setAuthError("");
+                setAuthMessage("");
+              }}
+            >
+              Login
+            </button>
+
+            <button
+              className={authMode === "register" ? "active" : ""}
+              onClick={() => {
+                setAuthMode("register");
+                setAuthError("");
+                setAuthMessage("");
+              }}
+            >
+              Register
+            </button>
+          </div>
+
+          <form className="auth-form" onSubmit={handleAuth}>
+            {authMode === "register" && (
+              <label>
+                Display Name
+                <input
+                  value={authDisplayName}
+                  onChange={(event) =>
+                    setAuthDisplayName(event.target.value)
+                  }
+                  placeholder="Your name"
+                  required
+                />
+              </label>
+            )}
+
+            <label>
+              Email
+              <input
+                type="email"
+                value={authEmail}
+                onChange={(event) => setAuthEmail(event.target.value)}
+                placeholder="you@example.com"
+                required
+              />
+            </label>
+
+            <label>
+              Password
+              <input
+                type="password"
+                value={authPassword}
+                onChange={(event) => setAuthPassword(event.target.value)}
+                placeholder="Enter your password"
+                minLength={6}
+                required
+              />
+            </label>
+
+            {authError && (
+              <div className="auth-error">{authError}</div>
+            )}
+
+            {authMessage && (
+              <div className="auth-message">{authMessage}</div>
+            )}
+
+            <button
+              type="submit"
+              className="auth-submit"
+              disabled={authSubmitting}
+            >
+              {authSubmitting
+                ? "Please wait..."
+                : authMode === "login"
+                  ? "Login"
+                  : "Create Account"}
+            </button>
+          </form>
+
+          <p className="auth-footer">
+            {authMode === "login"
+              ? "New to Gather? Create an account."
+              : "Already have an account? Login instead."}
+          </p>
+        </div>
+      </div>
+    );
+  }
+    
   return (
     <div className="app">
       <aside className="server-bar">
@@ -325,6 +718,9 @@ function App() {
                         onClick={() => {
                           setChannel(item);
                           setView("channels");
+                          setReplyTarget(null);
+                          setEditingMessageId(null);
+                          setOpenEmojiFor(null);
                         }}
                       >
                         <span className="channel-hash">
@@ -355,7 +751,12 @@ function App() {
                   <button
                     className={`dm-list-item ${activeDM === name ? "selected" : ""}`}
                     key={name}
-                    onClick={() => setActiveDM(name)}
+                    onClick={() => {
+                      setActiveDM(name)
+                      setReplyTarget(null);
+                      setEditingMessageId(null);
+                      setOpenEmojiFor(null);
+                    }}
                   >
                     <span
                       className="avatar dm-small-avatar"
@@ -374,9 +775,28 @@ function App() {
         <div className="user-panel">
           <div className="avatar you-avatar">Y</div>
           <div className="user-info">
-            <strong>You</strong>
+            <strong>
+              {profileLoading
+                ? "Loading..."
+                : profile?.display_name ||
+                  session.user.email?.split("@")[0] ||
+                  "User"}
+            </strong>
             <span>Online</span>
           </div>
+          <button
+            className="user-action"
+            title="Log out"
+            onClick={async () => {
+              const { error } = await supabase.auth.signOut();
+
+              if (error) {
+                window.alert(error.message);
+              }
+            }}
+          >
+            ↪
+          </button>
           <button className="user-action" title="Settings">⚙</button>
           <button className="user-action" title="Mute">🎙</button>
         </div>
@@ -442,7 +862,7 @@ function App() {
               </div>
 
               {currentMessages.map((item) => (
-                <div className="message" key={item.id}>
+                <div className="message message-row" key={item.id}>
                   <div
                     className="avatar message-avatar"
                     style={{ background: item.color }}
@@ -459,71 +879,184 @@ function App() {
                       </span>
                     </div>
 
-                    {item.replyTo && (
-                      <div className="reply-reference">
-                        ↳ {item.replyTo.name}: {item.replyTo.text}
+                    {editingMessageId === item.id ? (
+                      <div className="inline-edit">
+                        <textarea
+                          autoFocus
+                          value={editingText}
+                          onChange={(event) => setEditingText(event.target.value)}
+                          onKeyDown={(event) => {
+                            if (event.key === "Enter" && !event.shiftKey) {
+                              event.preventDefault();
+                              saveEdit(item.id);
+                            }
+
+                            if (event.key === "Escape") {
+                              cancelEdit();
+                            }
+                          }}
+                        />
+
+                        <div className="inline-edit-actions">
+                          <span>ESC to cancel · ENTER to save</span>
+                          <button type="button" onClick={cancelEdit}>
+                            Cancel
+                          </button>
+                          <button
+                            type="button"
+                            onClick={() => saveEdit(item.id)}
+                          >
+                            Save
+                          </button>
+                        </div>
                       </div>
+                    ) : (
+                      <>
+                        {item.replyTo && (
+                          <div className="reply-reference">
+                            ↳ {item.replyTo.name}: {item.replyTo.text}
+                          </div>
+                        )}
+
+                        <p>{item.text}</p>
+
+                        <div className="reaction-list">
+                          {Object.entries(item.reactions || {}).map(
+                            ([emoji, users]) => (
+                              <button
+                                className="reaction-chip"
+                                key={emoji}
+                                onClick={() => toggleReaction(item.id, emoji)}
+                              >
+                                {emoji} {users.length}
+                              </button>
+                            )
+                          )}
+                        </div>
+                      </>
                     )}
+                  </div>
 
-                    <p>{item.text}</p>
+                  {editingMessageId !== item.id && (
+                    <div className="message-toolbar">
+                      <button
+                        type="button"
+                        title="Add reaction"
+                        onClick={() =>
+                          setOpenEmojiFor(
+                            openEmojiFor === item.id ? null : item.id
+                          )
+                        }
+                      >
+                        😀
+                      </button>
 
-                    <div className="message-actions">
-                      <button onClick={() => startReply(item)}>↩ Reply</button>
-                      <button onClick={() => toggleReaction(item.id, "👍")}>👍</button>
-                      <button onClick={() => toggleReaction(item.id, "❤️")}>❤️</button>
-                      <button onClick={() => toggleReaction(item.id, "😂")}>😂</button>
+                      <button
+                        type="button"
+                        title="Reply"
+                        onClick={() => startReply(item)}
+                      >
+                        ↩
+                      </button>
 
                       {item.name === "You" && (
                         <>
-                          <button onClick={() => startEdit(item)}>✎ Edit</button>
-                          <button onClick={() => deleteMessage(item.id)}>× Delete</button>
+                          <button
+                            type="button"
+                            title="Edit"
+                            onClick={() => startEdit(item)}
+                          >
+                            ✎
+                          </button>
+
+                          <button
+                            type="button"
+                            title="Delete"
+                            onClick={() => deleteMessage(item.id)}
+                          >
+                            🗑
+                          </button>
                         </>
                       )}
                     </div>
+                  )}
 
-                    {Object.entries(item.reactions || {}).map(([emoji, users]) => (
+                  {openEmojiFor === item.id && (
+                    <div className="emoji-picker-popover">
                       <button
-                        className="reaction-chip"
-                        key={emoji}
-                        onClick={() => toggleReaction(item.id, emoji)}
+                        type="button"
+                        className="emoji-picker-close"
+                        onClick={() => setOpenEmojiFor(null)}
                       >
-                        {emoji} {users.length}
+                        ×
                       </button>
-                    ))}
-                  </div>
+
+                      <EmojiPicker
+                        theme={Theme.DARK}
+                        width={320}
+                        height={400}
+                        onEmojiClick={(emojiData) => {
+                          toggleReaction(item.id, emojiData.emoji);
+                          setOpenEmojiFor(null);
+                        }}
+                      />
+                    </div>
+                  )}
                 </div>
               ))}
-
             </>
           )}
         </section>
 
-        <form
-          className="message-input-area"
-          onSubmit={(event) => {
-            event.preventDefault();
-            sendMessage();
-          }}
-        >
-          <button type="button" className="add-button">＋</button>
-          <input
-            value={message}
-            onChange={(event) => setMessage(event.target.value)}
-            placeholder={
-              view === "dm"
-                ? activeDM ? `Message @${activeDM}` : "Select a conversation"
-                : channel ? `Message #${channel}` : "Select a channel first"
-            }
-            disabled={view === "dm" ? !activeDM : !channel}
-          />
-          <button
-            type="submit"
-            className="send-button"
-            disabled={view === "dm" ? !activeDM : !channel}
+        <div className="composer-area">
+          {replyTarget?.contextKey === contextKey && (
+            <div className="replying-banner">
+              <div className="replying-banner-content">
+                <strong>
+                  Replying to @{replyTarget.message.name}
+                </strong>
+                <span>{replyTarget.message.text}</span>
+              </div>
+
+              <button
+                type="button"
+                title="Cancel reply"
+                onClick={() => setReplyTarget(null)}
+              >
+                ×
+              </button>
+            </div>
+          )}
+
+          <form
+            className="message-input-area"
+            onSubmit={(event) => {
+              event.preventDefault();
+              sendMessage();
+            }}
           >
-            ➤
-          </button>
-        </form>
+            <button type="button" className="add-button">＋</button>
+
+            <input
+              value={message}
+              onChange={(event) => setMessage(event.target.value)}
+              placeholder={
+                view === "dm"
+                  ? activeDM ? `Message @${activeDM}` : "Select a conversation"
+                  : channel ? `Message #${channel}` : "Select a channel first"
+              }
+              disabled={view === "dm" ? !activeDM : !channel}
+            />
+
+            <button
+              type="submit"
+              className="send-button"
+              disabled={view === "dm" ? !activeDM : !channel}
+            >
+              ➤
+            </button>
+          </form>
+        </div>
       </main>
 
       <aside className="member-sidebar">
