@@ -34,6 +34,28 @@ type Message = {
   reactions?: Record<string, string[]>;
 };
 
+type DbChannel = {
+  id: string;
+  name: string;
+  category: string;
+};
+
+type DbMessage = {
+  id: string;
+  channel_id: string;
+  user_id: string;
+  content: string;
+  created_at: string;
+  edited_at: string | null;
+  reply_to_id: string | null;
+};
+
+type DbReaction = {
+  message_id: string;
+  user_id: string;
+  emoji: string;
+};
+
 const startingGroups: ChannelGroup[] = [
   { category: "WELCOME", channels: ["welcome", "announcements", "rules"] },
   { category: "GENERAL", channels: ["general", "random", "media"] },
@@ -52,11 +74,13 @@ function App() {
     const [session, setSession] = useState<Session | null>(null);
     const [authLoading, setAuthLoading] = useState(true);
     const [profile, setProfile] = useState<Profile | null>(null);
+    const [dbChannels, setDbChannels] = useState<DbChannel[]>([]);
     const [profileLoading, setProfileLoading] = useState(false);
     const [profileError, setProfileError] = useState("");
     const [members, setMembers] = useState<Member[]>([]);
     const [membersLoading, setMembersLoading] = useState(false);
     const [onlineUserIds, setOnlineUserIds] = useState<string[]>([]);
+    const [channel, setChannel] = useState("general");
     const [authMode, setAuthMode] = useState<"login" | "register">("login");
     const [authEmail, setAuthEmail] = useState("");
     const [authPassword, setAuthPassword] = useState("");
@@ -113,6 +137,29 @@ function App() {
       }
 
       loadProfile();
+    }, [session]);
+
+    useEffect(() => {
+      if (!session) {
+        setDbChannels([]);
+        return;
+      }
+
+      async function loadChannels() {
+        const { data, error } = await supabase
+          .from("channels")
+          .select("id, name, category")
+          .order("position", { ascending: true });
+
+        if (error) {
+          console.error("Load channels error:", error);
+          return;
+        }
+
+        setDbChannels(data ?? []);
+      }
+
+      loadChannels();
     }, [session]);
 
     useEffect(() => {
@@ -235,6 +282,186 @@ function App() {
       );
     }, [onlineUserIds]);
     
+    useEffect(() => {
+      if (!session) return;
+
+      const selectedChannel = dbChannels.find(
+        (item) => item.name === channel
+      );
+
+      if (!selectedChannel) return;
+
+      const channelId = selectedChannel.id;
+
+      let active = true;
+
+      async function loadMessages() {
+        const { data, error } = await supabase
+          .from("messages")
+          .select("id, channel_id, user_id, content, created_at, edited_at, reply_to_id")
+          .eq("channel_id", channelId)
+          .order("created_at", { ascending: true });
+
+        if (error) {
+          console.error("Load messages error:", error);
+          return;
+        }
+
+        if (!active) return;
+
+        const rows: DbMessage[] = (data ?? []) as DbMessage[];
+
+        const { data: reactionRows, error: reactionError } = await supabase
+        
+          .from("message_reactions")
+          .select("message_id, user_id, emoji")
+          .in(
+            "message_id",
+            rows.map((item) => item.id)
+          );
+
+        if (reactionError) {
+          console.error("Load reactions error:", reactionError);
+        }
+
+        const reactionMap: Record<string, Record<string, string[]>> = {};
+
+        ((reactionRows ?? []) as DbReaction[]).forEach((reaction) => {
+          if (!reactionMap[reaction.message_id]) {
+            reactionMap[reaction.message_id] = {};
+          }
+
+          if (!reactionMap[reaction.message_id][reaction.emoji]) {
+            reactionMap[reaction.message_id][reaction.emoji] = [];
+          }
+
+          reactionMap[reaction.message_id][reaction.emoji].push(
+            reaction.user_id
+          );
+        });
+
+        const userIds = [...new Set(rows.map((item) => item.user_id))];
+
+        let profiles: Profile[] = [];
+
+        if (userIds.length > 0) {
+          const { data: profileData, error: profileError } = await supabase
+            .from("profiles")
+            .select("*")
+            .in("id", userIds);
+
+          if (profileError) {
+            console.error("Load message profiles error:", profileError);
+          } else {
+            profiles = profileData ?? [];
+          }
+        }
+
+        if (!active) return;
+
+        const replyIds = [
+          ...new Set(
+            rows
+              .map((item) => item.reply_to_id)
+              .filter((id): id is string => !!id)
+          ),
+        ];
+
+        const repliedMessages = rows.filter((item) =>
+          replyIds.includes(item.id)
+        );
+        
+        const mappedMessages: Message[] = rows.map((item) => {
+          const sender = profiles.find(
+            (person) => person.id === item.user_id
+          );
+
+          const originalMessage = repliedMessages.find(
+            (reply) => reply.id === item.reply_to_id
+          );
+
+          const originalSender = originalMessage
+            ? profiles.find(
+                (person) => person.id === originalMessage.user_id
+              )
+            : undefined;
+
+          return {
+            id: item.id,
+            userId: item.user_id,
+            name:
+              sender?.display_name ||
+              sender?.username ||
+              "Unknown User",
+            color:
+              item.user_id === session!.user.id
+                ? "#65bd91"
+                : "#65a8dc",
+            time: new Date(item.created_at).toLocaleTimeString([], {
+              hour: "2-digit",
+              minute: "2-digit",
+            }),
+            text: item.content,
+            edited: !!item.edited_at,
+            reactions: reactionMap[item.id] ?? {},
+            replyTo: originalMessage
+              ? {
+                  id: originalMessage.id,
+                  name:
+                    originalSender?.display_name ||
+                    originalSender?.username ||
+                    "Unknown User",
+                  text: originalMessage.content,
+                }
+              : undefined,
+          };
+        });
+
+        setChannelMessages((previous) => ({
+          ...previous,
+          [channel]: mappedMessages,
+        }));
+      }
+
+      loadMessages();
+
+      const messagesSubscription = supabase
+        .channel(`messages-${channelId}`)
+        .on(
+          "postgres_changes",
+          {
+            event: "*",
+            schema: "public",
+            table: "messages",
+            filter: `channel_id=eq.${channelId}`,
+          },
+          () => {
+            loadMessages();
+          }
+        )
+
+        .on(
+          "postgres_changes",
+          {
+            event: "*",
+            schema: "public",
+            table: "message_reactions",
+          },
+          () => {
+            loadMessages();
+          }
+        )
+
+        .subscribe((status) => {
+          console.log("Messages Realtime:", status);
+        });
+
+      return () => {
+        active = false;
+        supabase.removeChannel(messagesSubscription);
+      };
+    }, [session, channel, dbChannels]);
+
     async function handleAuth(event: FormEvent<HTMLFormElement>) {
       event.preventDefault();
 
@@ -285,8 +512,6 @@ function App() {
     }
   const [groups, setGroups] = useState(startingGroups);
   const [collapsed, setCollapsed] = useState<Record<string, boolean>>({});
-  const [channel, setChannel] = useState("general");
-
   const [view, setView] = useState<"channels" | "dm">("channels");
   const [activeDM, setActiveDM] = useState<string | null>(null);
   const [dmList, setDmList] = useState<string[]>([]);
@@ -398,36 +623,59 @@ function App() {
     }
   }
 
-  function sendMessage() {
+  async function sendMessage() {
+    if (!session) return;
+
     const text = message.trim();
     if (!text) return;
+
+    // DM 暂时继续使用本地消息
+    if (view === "dm") {
+      const newMessage: Message = {
+        id: Date.now().toString(),
+        userId: session.user.id,
+        name: profile?.display_name || "You",
+        color: "#65bd91",
+        time: new Date().toLocaleTimeString([], {
+          hour: "2-digit",
+          minute: "2-digit",
+        }),
+        text,
+        reactions: {},
+      };
+
+      updateCurrentMessages((previous) => [...previous, newMessage]);
+      setMessage("");
+      return;
+    }
+
+    // 找到当前频道在 Supabase 中的 ID
+    const selectedChannel = dbChannels.find(
+      (item) => item.name === channel
+    );
+
+    if (!selectedChannel) {
+      window.alert("Channel not found in database.");
+      return;
+    }
 
     const validReply =
       replyTarget?.contextKey === contextKey
         ? replyTarget.message
         : null;
 
-    const newMessage: Message = {
-      id: Date.now().toString(),
-      userId: session.user.id,
-      name: "You",
-      color: "#65bd91",
-      time: new Date().toLocaleTimeString([], {
-        hour: "2-digit",
-        minute: "2-digit",
-      }),
-      text,
-      replyTo: validReply
-        ? {
-            id: validReply.id,
-            name: validReply.name,
-            text: validReply.text,
-          }
-        : undefined,
-      reactions: {},
-    };
+    const { error } = await supabase.from("messages").insert({
+      channel_id: selectedChannel.id,
+      user_id: session.user.id,
+      content: text,
+      reply_to_id: validReply?.id || null,
+    });
 
-    updateCurrentMessages((previous) => [...previous, newMessage]);
+    if (error) {
+      console.error("Send message error:", error);
+      window.alert(error.message);
+      return;
+    }
 
     setMessage("");
     setReplyTarget(null);
@@ -457,7 +705,7 @@ function App() {
   }
 
   function startEdit(item: Message) {
-    if (item.name !== "You") return;
+    if (item.userId !== session?.user.id) return;
 
     setEditingMessageId(item.id);
     setEditingText(item.text);
@@ -470,49 +718,148 @@ function App() {
     setEditingText("");
   }
 
-  function saveEdit(id: string) {
+  async function saveEdit(id: string) {
     const text = editingText.trim();
-    if (!text) return;
+    if (!text || !session) return;
 
-    updateCurrentMessages((previous) =>
-      previous.map((item) =>
-        item.id === id ? { ...item, text, edited: true } : item
-      )
-    );
+    // DM 暂时使用本地编辑
+    if (view === "dm") {
+      updateCurrentMessages((previous) =>
+        previous.map((item) =>
+          item.id === id ? { ...item, text, edited: true } : item
+        )
+      );
+
+      cancelEdit();
+      return;
+    }
+
+    // 频道消息更新到 Supabase
+    const { error } = await supabase
+      .from("messages")
+      .update({
+        content: text,
+        edited_at: new Date().toISOString(),
+      })
+      .eq("id", id)
+      .eq("user_id", session.user.id)
+      .select("id")
+      .single();
+
+    if (error) {
+      console.error("Edit message error:", error);
+      window.alert(error.message);
+      return;
+    }
 
     cancelEdit();
   }
 
-  function deleteMessage(id: string) {
+  async function deleteMessage(id: string) {
     if (!window.confirm("Delete this message?")) return;
+    if (!session) return;
 
-    updateCurrentMessages((previous) =>
-      previous.filter((item) => item.id !== id)
-    );
+    // DM 暂时使用本地删除
+    if (view === "dm") {
+      updateCurrentMessages((previous) =>
+        previous.filter((item) => item.id !== id)
+      );
+
+      if (editingMessageId === id) cancelEdit();
+      setOpenEmojiFor(null);
+      return;
+    }
+
+    // 频道消息从 Supabase 删除
+    const { error } = await supabase
+      .from("messages")
+      .delete()
+      .eq("id", id)
+      .eq("user_id", session.user.id)
+      .select("id")
+      .single();
+
+    if (error) {
+      console.error("Delete message error:", error);
+      window.alert(error.message);
+      return;
+    }
 
     if (editingMessageId === id) cancelEdit();
     setOpenEmojiFor(null);
   }
 
-  function toggleReaction(id: string, emoji: string) {
-    updateCurrentMessages((previous) =>
-      previous.map((item) => {
-        if (item.id !== id) return item;
+  async function toggleReaction(id: string, emoji: string) {
+    if (!session) return;
 
-        const reactions = { ...item.reactions };
-        const users = reactions[emoji] || [];
+    // DM 暂时保留本地反应
+    if (view === "dm") {
+      updateCurrentMessages((previous) =>
+        previous.map((item) => {
+          if (item.id !== id) return item;
 
-        reactions[emoji] = users.includes("You")
-          ? users.filter((user) => user !== "You")
-          : [...users, "You"];
+          const reactions = { ...item.reactions };
+          const users = reactions[emoji] || [];
+          const myId = session.user.id;
 
-        if (reactions[emoji].length === 0) {
-          delete reactions[emoji];
-        }
+          reactions[emoji] = users.includes(myId)
+            ? users.filter((user) => user !== myId)
+            : [...users, myId];
 
-        return { ...item, reactions };
-      })
-    );
+          if (reactions[emoji].length === 0) {
+            delete reactions[emoji];
+          }
+
+          return { ...item, reactions };
+        })
+      );
+
+      return;
+    }
+
+    // Check whether this user already reacted
+    const { data: existing, error: findError } = await supabase
+      .from("message_reactions")
+      .select("message_id")
+      .eq("message_id", id)
+      .eq("user_id", session.user.id)
+      .eq("emoji", emoji)
+      .maybeSingle();
+
+    if (findError) {
+      console.error("Find reaction error:", findError);
+      window.alert(findError.message);
+      return;
+    }
+
+    if (existing) {
+      // Remove existing reaction
+      const { error } = await supabase
+        .from("message_reactions")
+        .delete()
+        .eq("message_id", id)
+        .eq("user_id", session.user.id)
+        .eq("emoji", emoji);
+
+      if (error) {
+        console.error("Remove reaction error:", error);
+        window.alert(error.message);
+      }
+    } else {
+      // Add new reaction
+      const { error } = await supabase
+        .from("message_reactions")
+        .insert({
+          message_id: id,
+          user_id: session.user.id,
+          emoji,
+        });
+
+      if (error) {
+        console.error("Add reaction error:", error);
+        window.alert(error.message);
+      }
+    }
   }
 
   const currentMessages = view === "dm"
@@ -946,7 +1293,7 @@ function App() {
                         ↩
                       </button>
 
-                      {item.name === "You" && (
+                      {item.userId === session?.user.id && (
                         <>
                           <button
                             type="button"
