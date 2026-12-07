@@ -86,9 +86,9 @@ function App() {
     const [profile, setProfile] = useState<Profile | null>(null);
     const [dbChannels, setDbChannels] = useState<DbChannel[]>([]);
     const [profileLoading, setProfileLoading] = useState(false);
-    const [profileError, setProfileError] = useState("");
+    const [, setProfileError] = useState("");
     const [members, setMembers] = useState<Member[]>([]);
-    const [membersLoading, setMembersLoading] = useState(false);
+    const [, setMembersLoading] = useState(false);
     const [onlineUserIds, setOnlineUserIds] = useState<string[]>([]);
     const [channel, setChannel] = useState("general");
     const [authMode, setAuthMode] = useState<"login" | "register">("login");
@@ -700,11 +700,6 @@ function App() {
           }
 
           if (!active) return;
-
-          // 找出被回复的消息
-          const replyIds = rows
-            .map((item) => item.reply_to_id)
-            .filter((id): id is string => !!id);
 
           const mappedMessages: Message[] = rows.map((item) => {
             const sender = profiles.find(
