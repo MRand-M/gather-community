@@ -50,6 +50,16 @@ type DbMessage = {
   reply_to_id: string | null;
 };
 
+type DbDMMessage = {
+  id: string;
+  conversation_id: string;
+  user_id: string;
+  content: string;
+  created_at: string;
+  edited_at: string | null;
+  reply_to_id: string | null;
+};
+
 type DbReaction = {
   message_id: string;
   user_id: string;
@@ -513,9 +523,16 @@ function App() {
   const [groups, setGroups] = useState(startingGroups);
   const [collapsed, setCollapsed] = useState<Record<string, boolean>>({});
   const [view, setView] = useState<"channels" | "dm">("channels");
+
+  // DM 使用用户 ID，而不是显示名称
   const [activeDM, setActiveDM] = useState<string | null>(null);
   const [dmList, setDmList] = useState<string[]>([]);
   const [dmMessages, setDmMessages] = useState<Record<string, Message[]>>({});
+
+  // 对方用户 ID -> Supabase conversation ID
+  const [dmConversations, setDmConversations] = useState<
+    Record<string, string>
+  >({});
 
   const [message, setMessage] = useState("");
 
@@ -535,13 +552,276 @@ function App() {
     Record<string, Message[]>
   >({});
 
-  const selectedMember = members.find((member) => member.name === activeDM);
+  const selectedMember = members.find(
+    (member) => member.id === activeDM
+  );
 
-  function openDM(name: string) {
+  useEffect(() => {
+    if (!session || view !== "dm" || !activeDM) return;
+
+    const targetUserId = activeDM;
+
+    let active = true;
+    let messagesSubscription: ReturnType<typeof supabase.channel> | null = null;
+
+    async function loadDM() {
+      const currentUserId = session!.user.id;
+
+      const { data: tokenData } = await supabase.auth.getSession();
+
+      if (tokenData.session) {
+        const payload = JSON.parse(
+          atob(tokenData.session.access_token.split(".")[1])
+        );
+
+        console.log("JWT ROLE CHECK:", {
+          role: payload.role,
+          sub: payload.sub,
+          currentUserId,
+        });
+      }
+      
+      const { data: authData, error: authError } =
+        await supabase.auth.getSession();
+
+      console.log("DM AUTH CHECK:", {
+        hasSession: !!authData.session,
+        userId: authData.session?.user.id,
+        sessionUserId: currentUserId,
+        authError,
+      });
+
+      try {
+        // 1. 查找当前用户参与的所有 DM 会话
+        const { data: myParticipations, error: myError } = await supabase
+          .from("dm_participants")
+          .select("conversation_id")
+          .eq("user_id", currentUserId);
+
+        if (myError) throw myError;
+
+        const conversationIds = (myParticipations ?? []).map(
+          (item) => item.conversation_id
+        );
+
+        let conversationId: string | null = null;
+
+        // 2. 在这些会话中查找对方是否也参与
+        if (conversationIds.length > 0) {
+          const { data: sharedParticipations, error: sharedError } =
+            await supabase
+              .from("dm_participants")
+              .select("conversation_id")
+              .eq("user_id", activeDM)
+              .in("conversation_id", conversationIds)
+              .limit(1);
+
+          if (sharedError) throw sharedError;
+
+          conversationId = sharedParticipations?.[0]?.conversation_id ?? null;
+        }
+
+        // 3. 如果没有共同会话，就创建一个
+        if (!conversationId) {
+          const { data: newConversation, error: createError } =
+            await supabase
+              .from("dm_conversations")
+              .insert({})
+              .select("id")
+              .single();
+
+          if (createError) throw createError;
+
+          conversationId = newConversation.id;
+
+          const { data: creatorCheck, error: creatorCheckError } =
+            await supabase.rpc("is_dm_conversation_creator", {
+              _conversation_id: conversationId,
+            });
+
+          console.log("DM CREATOR CHECK:", {
+            conversationId,
+            currentUserId,
+            targetUserId,
+            creatorCheck,
+            creatorCheckError,
+          });
+
+          const { error: participantError } = await supabase.rpc(
+            "create_dm_participants",
+            {
+              _conversation_id: conversationId,
+              _target_user_id: targetUserId,
+            }
+          );
+
+          if (participantError) {
+            console.error("DM PARTICIPANT ERROR:", participantError);
+            throw participantError;
+          }
+        }
+
+        if (!active) return;
+
+        setDmConversations((previous) => ({
+          ...previous,
+          [targetUserId]: conversationId!,
+        }));
+
+        // 4. 加载 DM 消息
+        async function loadMessages() {
+          const { data, error } = await supabase
+            .from("dm_messages")
+            .select(
+              "id, conversation_id, user_id, content, created_at, edited_at, reply_to_id"
+            )
+            .eq("conversation_id", conversationId!)
+            .order("created_at", { ascending: true });
+
+          if (error) throw error;
+          if (!active) return;
+
+          const rows = (data ?? []) as DbDMMessage[];
+
+          // 获取所有发送者的资料
+          const userIds = [...new Set(rows.map((item) => item.user_id))];
+
+          let profiles: Profile[] = [];
+
+          if (userIds.length > 0) {
+            const { data: profileData, error: profileError } = await supabase
+              .from("profiles")
+              .select("*")
+              .in("id", userIds);
+
+            if (profileError) throw profileError;
+
+            profiles = profileData ?? [];
+          }
+
+          if (!active) return;
+
+          // 找出被回复的消息
+          const replyIds = rows
+            .map((item) => item.reply_to_id)
+            .filter((id): id is string => !!id);
+
+          const mappedMessages: Message[] = rows.map((item) => {
+            const sender = profiles.find(
+              (person) => person.id === item.user_id
+            );
+
+            const originalMessage = rows.find(
+              (reply) => reply.id === item.reply_to_id
+            );
+
+            const originalSender = originalMessage
+              ? profiles.find(
+                  (person) => person.id === originalMessage.user_id
+                )
+              : undefined;
+
+            return {
+              id: item.id,
+              userId: item.user_id,
+              name:
+                sender?.display_name ||
+                sender?.username ||
+                "Unknown User",
+              color:
+                item.user_id === currentUserId
+                  ? "#65bd91"
+                  : "#65a8dc",
+              time: new Date(item.created_at).toLocaleTimeString([], {
+                hour: "2-digit",
+                minute: "2-digit",
+              }),
+              text: item.content,
+              edited: !!item.edited_at,
+              reactions: {},
+              replyTo: originalMessage
+                ? {
+                    id: originalMessage.id,
+                    name:
+                      originalSender?.display_name ||
+                      originalSender?.username ||
+                      "Unknown User",
+                    text: originalMessage.content,
+                  }
+                : undefined,
+            };
+          });
+
+          setDmMessages((previous) => ({
+            ...previous,
+            [targetUserId]: mappedMessages,
+          }));
+        }
+
+        await loadMessages();
+
+        if (!active) return;
+
+        // 5. 监听 DM 消息变化
+        messagesSubscription = supabase
+          .channel(`dm-messages-${conversationId}`)
+          .on(
+            "postgres_changes",
+            {
+              event: "*",
+              schema: "public",
+              table: "dm_messages",
+              filter: `conversation_id=eq.${conversationId}`,
+            },
+            () => {
+              loadMessages().catch((error) => {
+                console.error("Reload DM messages error:", error);
+              });
+            }
+          )
+          .subscribe((status) => {
+            console.log("DM Messages Realtime:", status);
+          });
+      } catch (error) {
+        console.error("Load DM error:", error);
+
+        const dbError = error as {
+          message?: string;
+          code?: string;
+          details?: string;
+          hint?: string;
+        };
+
+        console.log(
+          "DM ERROR:",
+          JSON.stringify(error, null, 2)
+        );
+
+        if (active) {
+          window.alert(
+            dbError.message || "Failed to load DM."
+          );
+        }
+      }
+    }
+
+    loadDM();
+
+    return () => {
+      active = false;
+
+      if (messagesSubscription) {
+        supabase.removeChannel(messagesSubscription);
+      }
+    };
+  }, [session, view, activeDM]);
+
+  function openDM(userId: string) {
     setDmList((previous) =>
-      previous.includes(name) ? previous : [...previous, name]
+      previous.includes(userId) ? previous : [...previous, userId]
     );
-    setActiveDM(name);
+
+    setActiveDM(userId);
     setView("dm");
     setMessage("");
     setReplyTarget(null);
@@ -629,23 +909,39 @@ function App() {
     const text = message.trim();
     if (!text) return;
 
-    // DM 暂时继续使用本地消息
+    // DM 保存到 Supabase
     if (view === "dm") {
-      const newMessage: Message = {
-        id: Date.now().toString(),
-        userId: session.user.id,
-        name: profile?.display_name || "You",
-        color: "#65bd91",
-        time: new Date().toLocaleTimeString([], {
-          hour: "2-digit",
-          minute: "2-digit",
-        }),
-        text,
-        reactions: {},
-      };
+      if (!activeDM) return;
 
-      updateCurrentMessages((previous) => [...previous, newMessage]);
+      const conversationId = dmConversations[activeDM];
+
+      if (!conversationId) {
+        window.alert("DM conversation is not ready yet. Please try again.");
+        return;
+      }
+
+      const validReply =
+        replyTarget?.contextKey === contextKey
+          ? replyTarget.message
+          : null;
+
+      const { error } = await supabase
+        .from("dm_messages")
+        .insert({
+          conversation_id: conversationId,
+          user_id: session.user.id,
+          content: text,
+          reply_to_id: validReply?.id || null,
+        });
+
+      if (error) {
+        console.error("Send DM message error:", error);
+        window.alert(error.message);
+        return;
+      }
+
       setMessage("");
+      setReplyTarget(null);
       return;
     }
 
@@ -1079,14 +1375,15 @@ function App() {
                   No conversations yet. Click a member on the right to start a DM.
                 </p>
               )}
-              {dmList.map((name) => {
-                const person = members.find((member) => member.name === name);
+              {dmList.map((userId) => {
+                const person = members.find((member) => member.id === userId);
+                if (!person) return null;
                 return (
                   <button
-                    className={`dm-list-item ${activeDM === name ? "selected" : ""}`}
-                    key={name}
+                    className={`dm-list-item ${activeDM === userId ? "selected" : ""}`}
+                    key={userId}
                     onClick={() => {
-                      setActiveDM(name)
+                      setActiveDM(userId);
                       setReplyTarget(null);
                       setEditingMessageId(null);
                       setOpenEmojiFor(null);
@@ -1096,9 +1393,9 @@ function App() {
                       className="avatar dm-small-avatar"
                       style={{ background: person?.color || "#777" }}
                     >
-                      {name[0]}
+                      {person.name[0]}
                     </span>
-                    <span>{name}</span>
+                    <span>{person.name}</span>
                   </button>
                 );
               })}
@@ -1185,7 +1482,9 @@ function App() {
                 </div>
                 <h1>
                   {view === "dm"
-                    ? `This is the beginning of your conversation with ${activeDM}.`
+                    ? `This is the beginning of your conversation with ${
+                        selectedMember?.name || "this user"
+                      }.`
                     : `Welcome to #${channel}!`}
                 </h1>
                 <p>
@@ -1376,7 +1675,9 @@ function App() {
               onChange={(event) => setMessage(event.target.value)}
               placeholder={
                 view === "dm"
-                  ? activeDM ? `Message @${activeDM}` : "Select a conversation"
+                  ? activeDM
+                    ? `Message @${selectedMember?.name || "User"}`
+                    : "Select a conversation"
                   : channel ? `Message #${channel}` : "Select a channel first"
               }
               disabled={view === "dm" ? !activeDM : !channel}
@@ -1402,7 +1703,7 @@ function App() {
           <button
             className="member"
             key={member.name}
-            onClick={() => openDM(member.name)}
+            onClick={() => openDM(member.id)}
             title={`Message ${member.name}`}
           >
             <div
